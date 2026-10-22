@@ -1,0 +1,5 @@
+# Generated QR images (the script saves into the folder it is run from)
+*.jpg
+*.jpeg
+
+.DS_Store
