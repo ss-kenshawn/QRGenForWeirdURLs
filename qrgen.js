@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Prompt for a link (https://, itms-services://, any URI) and save a 512x512 JPEG QR code.
+// Prompt for a link (https://, itms-services://, any URI) and save a 512x512 JPEG QR code,
+// optionally with a text label underneath (the QR shrinks to make room for it).
 // No dependencies: QR encoder (byte mode, ECC level M) and baseline grayscale JPEG encoder are below.
 'use strict';
 const fs = require('fs');
@@ -7,7 +8,9 @@ const path = require('path');
 const readline = require('readline');
 
 const SIZE = 512;
-const BORDER = 4; // quiet zone in modules; 4 is the spec minimum
+// Quiet zone in modules. The spec minimum is 4; 2 fills the image better and phone scanners cope,
+// as long as the image sits on a light background (it's the only white margin the code has).
+const BORDER = 2;
 const QUALITY = 60;
 const SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
@@ -341,19 +344,85 @@ function encodeJpeg(pixels, width, height, quality) {
 }
 
 // ---------------------------------------------------------------------------
+// Label: 5x8 bitmap font, printable ASCII 0x20-0x7e. 5 column bytes per glyph,
+// bit 0 = top row, bit 6 = baseline, bit 7 = descender.
+// ---------------------------------------------------------------------------
 
-function renderQr(text) {
+const LABEL_MARGIN = 8; // px kept clear left, right and below the label
+const FONT = Buffer.from(`
+  0000000000 00005f0000 0007000700 147f147f14 242a7f2a12 2313086462 3649552250 0005030000
+  001c224100 0041221c00 14083e0814 08083e0808 00e0600000 0808080808 0060600000 2010080402
+  3e5149453e 00427f4000 4261514946 2141454b31 1814127f10 2745454539 3c4a494930 0171090503
+  3649494936 064949291e 0066660000 00e6660000 0814224100 1414141414 0041221408 0201510906
+  324979413e 7e1111117e 7f49494936 3e41414122 7f4141221c 7f49494941 7f09090901 3e4149497a
+  7f0808087f 00417f4100 2040413f01 7f08142241 7f40404040 7f020c027f 7f0408107f 3e4141413e
+  7f09090906 3e4151215e 7f09192946 4649494931 01017f0101 3f4040403f 1f2040201f 3f4038403f
+  6314081463 0708700807 6151494543 007f414100 0204081020 0041417f00 0402010204 8080808080
+  0001020400 2054545478 7f48444438 3844444420 384444487f 3854545418 087e090102 18a4a4a47c
+  7f08040478 00447d4000 4080847d00 7f10284400 00417f4000 7c04180478 7c08040478 3844444438
+  fc24242418 18242424fc 7c08040408 4854545420 043f444020 3c4040207c 1c2040201c 3c4030403c
+  4428102844 1ca0a0a07c 4464544c44 0008364100 00007f0000 0041360800 0804081008`.replace(/\s/g, ''), 'hex');
+
+// Greedy word wrap; words longer than a line are hard-split.
+function wrap(text, maxChars) {
+  const lines = [];
+  let cur = '';
+  for (let word of text.split(' ')) {
+    for (; word.length > maxChars; word = word.slice(maxChars)) {
+      if (cur) { lines.push(cur); cur = ''; }
+      lines.push(word.slice(0, maxChars));
+    }
+    if (!cur) cur = word;
+    else if (cur.length + 1 + word.length <= maxChars) cur += ' ' + word;
+    else { lines.push(cur); cur = word; }
+  }
+  if (cur) lines.push(cur);
+  return lines;
+}
+
+// Largest pixel scale (3..2) that fits the label on two lines; at scale 2 it takes as many as it needs.
+function layoutLabel(label) {
+  for (let scale = 3; ; scale--) {
+    const lines = wrap(label, Math.floor((SIZE - 2 * LABEL_MARGIN + scale) / (6 * scale)));
+    if (lines.length <= 2 || scale === 2) return { scale, lines };
+  }
+}
+
+// Non-ASCII characters can't be drawn with the built-in font and become '?'.
+const cleanLabel = (label) => [...label.trim().replace(/\s+/g, ' ')].map((c) => (c >= ' ' && c <= '~' ? c : '?')).join('');
+
+// ---------------------------------------------------------------------------
+
+function renderQr(text, label = '') {
   const qr = makeQr(text);
   const n = qr.length;
-  const box = Math.floor(SIZE / (n + BORDER * 2)); // >= 2 even at version 40 (177 + 8 modules)
+  const { scale, lines } = layoutLabel(cleanLabel(label));
+  const textH = lines.length ? lines.length * 10 * scale - 2 * scale : 0;
 
-  // Integer box size keeps every module the same width; leftover pixels become extra white margin.
+  // The QR shrinks to leave room for the label. Integer box size keeps every module the same width;
+  // leftover pixels become extra white margin. Without a label, box >= 2 even at version 40 (177 + 4 modules).
+  const box = Math.floor((SIZE - (lines.length ? textH + LABEL_MARGIN : 0)) / (n + BORDER * 2));
+  if (box < 2) throw new Error('Label is too long to fit with this link — shorten the label.');
+  // Center QR + label vertically, but never closer to the top edge than the quiet zone.
+  const visibleH = n * box + (lines.length ? BORDER * box + textH : 0);
+  const left = Math.floor((SIZE - n * box) / 2);
+  const top = Math.max(BORDER * box, Math.floor((SIZE - visibleH) / 2));
+
   const pixels = new Uint8Array(SIZE * SIZE).fill(255);
-  const offset = Math.floor((SIZE - n * box) / 2);
-  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
-    if (!qr[y][x]) continue;
-    for (let py = 0; py < box; py++) pixels.fill(0, (offset + y * box + py) * SIZE + offset + x * box, (offset + y * box + py) * SIZE + offset + (x + 1) * box);
-  }
+  const rect = (x, y, w, h) => { for (let r = y; r < y + h; r++) pixels.fill(0, r * SIZE + x, r * SIZE + x + w); };
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (qr[y][x]) rect(left + x * box, top + y * box, box, box);
+
+  // Label starts where the bottom quiet zone ends, so it never eats into the margin scanners need.
+  lines.forEach((line, i) => {
+    const y = top + (n + BORDER) * box + i * 10 * scale;
+    let x = Math.floor((SIZE - (6 * line.length - 1) * scale) / 2);
+    for (let k = 0; k < line.length; k++, x += 6 * scale) {
+      const g = (line.charCodeAt(k) - 0x20) * 5;
+      for (let col = 0; col < 5; col++) for (let row = 0; row < 8; row++) {
+        if ((FONT[g + col] >> row) & 1) rect(x + col * scale, y + row * scale, scale, scale);
+      }
+    }
+  });
   return encodeJpeg(pixels, SIZE, SIZE, QUALITY);
 }
 
@@ -396,9 +465,11 @@ async function main() {
     if (!link) break;
     if (!SCHEME.test(link)) console.log('  Note: no scheme (e.g. https://) found — encoding exactly as typed.');
     const name = (await ask('Name (blank for default): ')) || '';
+    const label = (await ask('Label (blank for none): ')) || '';
+    if (/[^\x20-\x7e]/.test(label.trim())) console.log('  Note: only basic Latin letters, digits and symbols can be drawn — others show as ?.');
     try {
       const out = outputPath(name);
-      const jpg = renderQr(link);
+      const jpg = renderQr(link, label);
       fs.writeFileSync(out, jpg);
       console.log(`  Saved ${out} (${(jpg.length / 1024).toFixed(1)} KB)`);
     } catch (e) {

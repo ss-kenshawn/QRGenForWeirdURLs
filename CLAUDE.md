@@ -3,7 +3,7 @@
 ## Project Overview
 
 A single-file Node.js CLI (`qrgen.js`) that prompts for a link plus an optional file name and
-saves a 512×512 JPEG QR code. Built for URIs that other generators handle badly
+label, and saves a 512×512 JPEG QR code (the QR shrinks to fit a label underneath). Built for URIs that other generators handle badly
 (e.g. `itms-services://`). See `README.md` for user-facing usage.
 
 ```
@@ -18,12 +18,13 @@ QRGenForWeirdURLs/
 
 | Section | What it does |
 |---------|--------------|
-| Constants (`SIZE`, `BORDER`, `QUALITY`, `SCHEME`) | Output size, quiet zone, JPEG quality, URI-scheme check |
+| Constants (`SIZE`, `BORDER`, `QUALITY`, `SCHEME`) | Output size, quiet zone (2 modules — deliberately half the spec's 4), JPEG quality, URI-scheme check |
 | QR encoder (`makeQr` and helpers) | ISO/IEC 18004, byte mode, ECC level M only, versions 1–40 |
 | JPEG encoder (`encodeJpeg`) | Baseline grayscale JPEG |
-| `renderQr` | QR matrix → 512×512 pixels → JPEG bytes |
+| Label (`FONT`, `wrap`, `layoutLabel`, `cleanLabel`) | Built-in 5×8 ASCII bitmap font; picks scale 3→2 and word-wraps; non-ASCII → `?` |
+| `renderQr(text, label)` | QR matrix (+ optional label below the quiet zone) → 512×512 pixels → JPEG bytes; QR shrinks for the label, but module size never goes below 2 px (throws instead) |
 | `cleanName` / `outputPath` | Sanitizes the typed name; falls back to `qr_<timestamp>`; never overwrites (`_2`, `_3`, …) |
-| `main` | Prompt loop: Link → Name → save; blank link or EOF quits |
+| `main` | Prompt loop: Link → Name → Label → save; blank link or EOF quits |
 
 `makeQr`, `renderQr` and `encodeJpeg` are exported for reuse/testing.
 
@@ -43,12 +44,13 @@ No test framework. Pipe input from a scratch folder (images land in the current 
 
 ```bash
 mkdir -p /tmp/qrtest && cd /tmp/qrtest
-printf 'https://example.com\nmy-name\nhttps://example.com\n\n' | node /path/to/qrgen.js
+printf 'https://example.com\nmy-name\nMy label\nhttps://example.com\n\n\n' | node /path/to/qrgen.js
 file *.jpg   # expect: JPEG image data ... 512x512
 ```
 
 Cover: custom name, blank name (default), duplicate name, name with `/` or `.jpg`,
-input ending mid-prompt (EOF), blank link to quit. Scan one output with a phone to be sure.
+input ending mid-prompt (EOF), blank link to quit, short/long/non-ASCII label, blank label, long label + very long link (should error).
+Open a labelled image to check the text renders. Scan one output with a phone to be sure.
 
 ## Git
 
